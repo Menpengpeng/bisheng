@@ -124,6 +124,9 @@ class OutputNode(BaseNode):
             msg_params['options'] = self.node_data.get_variable_info('output_result').options
             self.callback_manager.on_output_choose(data=OutputMsgChooseData(**msg_params))
         else:
+            # Only this explicitly named, non-interactive output carries a WMS action.
+            if self.name == 'wms_ui_action_v1':
+                msg_params['output_key'] = self.name
             self.graph_state.save_context(content=self._parsed_output_msg,
                                           msg_sender='AI')
             self.callback_manager.on_output_msg(OutputMsgData(**msg_params))

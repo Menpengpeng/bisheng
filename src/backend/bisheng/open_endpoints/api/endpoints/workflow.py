@@ -16,6 +16,7 @@ from bisheng.common.schemas.telemetry.event_data_schema import ApplicationAliveE
 from bisheng.common.services import telemetry_service
 from bisheng.core.logger import trace_id_var
 from bisheng.mcp_manage.clients.base import use_wms_user_token
+from bisheng.mcp_manage.wms_request import read_request
 from bisheng.open_api.domain.context import OpenApiExecutionSnapshot, get_current_open_api_principal
 from bisheng.open_api.domain.scopes import open_api_scope
 from bisheng.open_api.domain.services.session_subject_service import session_subject_from_principal
@@ -59,6 +60,7 @@ async def invoke_workflow(body: OpenWorkflowInvokeRequest, request: Request):
         user_input=body.input,
         message_id=body.message_id,
         wms_user_token=request.headers.get("X-WMS-User-Token"),
+        wms_request=read_request(request.headers),
     )
     session_id = invocation.session_id
     logger.debug(f"waiting workflow over or input: {workflow_id}, {session_id}")

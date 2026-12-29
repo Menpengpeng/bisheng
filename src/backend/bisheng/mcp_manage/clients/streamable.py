@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from mcp.client.streamable_http import streamablehttp_client
 
 from bisheng.mcp_manage.clients.base import BaseMcpClient, get_wms_user_token
+from bisheng.mcp_manage.wms_request import REQUEST_ID, tool_headers
 
 
 class StreamableClient(BaseMcpClient):
@@ -30,14 +31,15 @@ class StreamableClient(BaseMcpClient):
         """
         kwargs = self.kwargs.copy()
         wms_user_token = get_wms_user_token()
+        reserved = {REQUEST_ID.lower()}
+        if self.forward_wms_user_token and (wms_user_token or is_tool_execution):
+            reserved.add("authorization")
+        headers = {k: v for k, v in (kwargs.get("headers") or {}).items() if k.lower() not in reserved}
         if self.forward_wms_user_token and wms_user_token:
-            headers = dict(kwargs.get("headers") or {})
             headers["Authorization"] = f"Bearer {wms_user_token}"
-            kwargs["headers"] = headers
-        elif self.forward_wms_user_token and is_tool_execution:
-            headers = dict(kwargs.get("headers") or {})
-            headers.pop("Authorization", None)
-            kwargs["headers"] = headers
+            if is_tool_execution:
+                headers.update(tool_headers())
+        kwargs["headers"] = headers
         async with streamablehttp_client(url=self.url, **kwargs) as (read, write, _):
             yield read, write
 

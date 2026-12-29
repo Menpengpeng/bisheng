@@ -12,6 +12,7 @@ from bisheng.core.logger import trace_id_var
 from bisheng.database.models.flow import FlowDao
 from bisheng.open_api.domain.services.execution_context import restore_execution_context
 from bisheng.mcp_manage.clients.base import use_wms_user_token_context
+from bisheng.mcp_manage.wms_request import request_context
 from bisheng.permission.application.business_authorization import require_business_action
 from bisheng.permission.application.identity import get_current_permission_actor
 from bisheng.public_endpoints.domain.services.guest_policy import should_skip_public_workflow_use
@@ -155,12 +156,13 @@ def execute_workflow(
     user_id: int,
     source: str = "platform",
     execution_snapshot: dict | None = None,
+    wms_request: str | None = None,
 ):
     """Implementationworkflow"""
     trace_id_var.set(unique_id)
     start_time = time.time()
     try:
-        with restore_execution_context(execution_snapshot) as snapshot:
+        with restore_execution_context(execution_snapshot) as snapshot, request_context(wms_request):
             # Guest runs skip `use` only when session.flow_id matches this workflow.
             _authorize_workflow_use(snapshot, user_id, workflow_id, chat_id)
             _execute_workflow(unique_id, workflow_id, chat_id, user_id, source)
@@ -202,12 +204,13 @@ def continue_workflow(
     user_id: int,
     source: str = "platform",
     execution_snapshot: dict | None = None,
+    wms_request: str | None = None,
 ):
     """Resumeworkflow"""
     trace_id_var.set(unique_id)
     start_time = time.time()
     try:
-        with restore_execution_context(execution_snapshot) as snapshot:
+        with restore_execution_context(execution_snapshot) as snapshot, request_context(wms_request):
             _authorize_workflow_use(snapshot, user_id, workflow_id, chat_id)
             _continue_workflow(unique_id, workflow_id, chat_id, user_id, source)
     finally:

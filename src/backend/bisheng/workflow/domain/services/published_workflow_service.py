@@ -58,6 +58,7 @@ class PublishedWorkflowService:
         user_input: dict | None,
         message_id: int | None,
         wms_user_token: str | None = None,
+        wms_request: str | None = None,
     ) -> WorkflowInvocation:
         workflow_info = await cls.get_workflow(workflow_id)
         if not session_id:
@@ -93,6 +94,7 @@ class PublishedWorkflowService:
             callback.set_workflow_status(WorkflowStatus.WAITING.value)
             execute_workflow.apply_async(
                 [unique_id, workflow_id, chat_id, operator_user_id, "api", snapshot_data],
+                kwargs={"wms_request": wms_request} if wms_request else {},
                 queue=worker,
             )
         elif status_info["status"] == WorkflowStatus.INPUT.value:
@@ -104,6 +106,7 @@ class PublishedWorkflowService:
             await callback.async_set_workflow_status(WorkflowStatus.INPUT_OVER.value)
             continue_workflow.apply_async(
                 [unique_id, workflow_id, chat_id, operator_user_id, "api", snapshot_data],
+                kwargs={"wms_request": wms_request} if wms_request else {},
                 queue=worker,
             )
         return WorkflowInvocation(
