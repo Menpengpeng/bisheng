@@ -42,6 +42,65 @@ def test_invalid_authorization_fails_before_request(value):
     assert "bad" not in str(caught.value)
 
 
+@pytest.mark.parametrize("flag", [False, "true", 1])
+def test_error_output_requires_explicit_boolean(monkeypatch, flag):
+    """AC-05 只有布尔值 true 能开启错误输出。"""
+    doc = document()
+    doc["paths"]["/receive"]["post"]["x-return-error-response"] = flag
+    params = OpenApiSchema(doc).parse_paths()[0]
+    monkeypatch.setattr("requests.post", lambda *a, **kw: SimpleNamespace(status_code=403, text="private"))
+    with pytest.raises(ValueError, match="api_call_fail: 403"):
+        OpenApiTools(url="https://fixture.example", params=params).run(Authorization="fixture", body=[1])
+
+
+@pytest.mark.parametrize("status", [400, 403, 409, 422])
+def test_safe_business_error(monkeypatch, status):
+    """AC-05 保留业务错误并清除固定密钥、动态凭据及调试详情。"""
+    impl = tool(headers={"X-Key": "fixed-value"})
+    impl.params["x-return-error-response"] = True
+    body = {
+        "error": {
+            "code": "Outbound:PalletHasTask",
+            "message": "托盘已占用 fixed-value Bearer dynamic-value",
+            "data": {"0": "PT-TEST", "1": "dynamic-value", "headers": "private"},
+            "details": "private",
+            "validationErrors": [{"stack": "private"}],
+        }
+    }
+    response = SimpleNamespace(status_code=status, content=json.dumps(body).encode())
+    monkeypatch.setattr("requests.post", lambda *a, **kw: response)
+    result = impl.run(Authorization="dynamic-value", body=[1])
+    error = json.loads(result)["error"]
+    assert error["code"] == "Outbound:PalletHasTask" and error["message"].startswith("托盘已占用")
+    assert error["data"]["0"] == "PT-TEST"
+    assert all(value not in result for value in ("fixed-value", "dynamic-value", "private"))
+
+
+@pytest.mark.parametrize("status", [401, 403, 500, 503])
+def test_safe_fallback_without_dynamic_headers(monkeypatch, status):
+    """AC-05 即使没有动态请求头也不透传鉴权错误、服务器诊断信息或 HTML。"""
+    impl = OpenApiTools(url="https://fixture.example", params={
+        "path": "/test", "method": "get", "parameters": [], "x-return-error-response": True
+    })
+    body = b"<html>private</html>" if status == 403 else b'{"error":{"message":"private"}}'
+    monkeypatch.setattr("requests.get", lambda *a, **kw: SimpleNamespace(status_code=status, content=body))
+    result = impl.run()
+    assert json.loads(result)["error"]["code"] == f"HTTP_{status}"
+    assert "private" not in result
+
+
+def test_transport_timeout_still_raises(monkeypatch):
+    """AC-05 无 HTTP 响应时继续抛出网络异常。"""
+    def timeout(*args, **kwargs):
+        raise TimeoutError("timeout")
+
+    monkeypatch.setattr("requests.post", timeout)
+    impl = tool()
+    impl.params["x-return-error-response"] = True
+    with pytest.raises(TimeoutError):
+        impl.run(Authorization="fixture", body=[1])
+
+
 @pytest.mark.parametrize("name", ["Host", "Cookie", "Content-Length", "X-Forwarded-For", "body", "AUTHORIZATION"])
 def test_reject_unsafe_or_ambiguous_header(name):
     """AC-03 拒绝连接控制头和同名参数。"""

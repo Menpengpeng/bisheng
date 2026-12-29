@@ -67,6 +67,8 @@ class OpenApiSchema:
                     "operationId": method_info["operationId"],
                     "parameters": [],
                 }
+                if method_info.get("x-return-error-response") is True:
+                    one_api_info["x-return-error-response"] = True
                 if "requestBody" in method_info:
                     for content_type, content in method_info["requestBody"]["content"].items():
                         if "$ref" in content["schema"]:

@@ -1,3 +1,5 @@
+import json
+import re
 from typing import Any, Optional
 
 from langchain_core.tools import BaseTool
@@ -45,6 +47,53 @@ class OpenApiTools(APIToolBase):
             if param.get("required") and key not in fixed and param["name"] not in dynamic:
                 raise ValueError(f"Missing required header: {param['name']}")
         return dynamic
+
+    def _error_output(self, status: int, body: bytes, dynamic: dict) -> str:
+        """仅向下游暴露脱敏的业务字段。鉴权失败和服务故障不回显上游正文。"""
+        error = {"code": f"HTTP_{status}", "message": f"接口请求失败 (HTTP {status})"}
+        if status == 401:
+            error["message"] = "接口鉴权失败。请检查登录凭证。"
+        elif status >= 500:
+            error["message"] = f"上游服务异常 (HTTP {status})。请核实业务处理结果。"
+        elif len(body) <= 65536:
+            try:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
+                # 网关可能返回 HTML 或无效 JSON。避免把原文写入工作流。
+                payload = None
+            source = payload.get("error", payload) if isinstance(payload, dict) else None
+            if isinstance(source, dict) and isinstance(source.get("message"), str) and source["message"].strip():
+                error.update(self._business_error_fields(source, dynamic))
+        return json.dumps({"error": error}, ensure_ascii=False)
+
+    def _business_error_fields(self, source: dict, dynamic: dict) -> dict:
+        secrets = {self.api_key} if self.api_key else set()
+        for name, value in {**self.headers, **dynamic}.items():
+            if value and name.lower() != "content-type":
+                secrets.add(value)
+                secrets.add(re.sub(r"^(Bearer|Basic) +", "", value, flags=re.IGNORECASE))
+        credentials = sorted(filter(None, secrets), key=len, reverse=True)
+
+        def redact(text: str) -> str:
+            for secret in credentials:
+                text = text.replace(secret, "******")
+            return re.sub(r"(?i)\b(?:Bearer|Basic)\s+\S+", "******", text)[:1024]
+
+        fields = {"message": redact(source["message"])}
+        if type(source.get("code")) in (str, int):
+            fields["code"] = redact(str(source["code"]))
+        # WMS 的编号参数包含托盘号等业务信息。排除堆栈、请求头和调试字段。
+        data = source.get("data")
+        if isinstance(data, dict):
+            fields["data"] = {
+                key: redact(value) if isinstance(value, str) else value
+                for key, value in data.items()
+                if key.isdecimal() and type(value) in (str, int, bool, type(None))
+            }
+        for key in ("details", "data", "validationErrors"):
+            if key in source and source[key] is None:
+                fields[key] = None
+        return fields
 
     def get_params_json(self, **kwargs):
         params_define = {}
@@ -167,9 +216,14 @@ class OpenApiTools(APIToolBase):
             resp = client.delete(path, params=params, json=json_data, **extra)
         else:
             raise Exception(f'http method is not support: {method}')
-        if dynamic and not 200 <= resp.status_code < 300:
-            raise ValueError(f"api_call_fail: {resp.status_code}")
-        if not dynamic and resp.status_code != 200:
+        return_errors = self.params.get("x-return-error-response") is True
+        if return_errors and resp.status_code >= 400:
+            body = resp.content if resp.status_code < 500 and resp.status_code != 401 else b""
+            return self._error_output(resp.status_code, body, dynamic)
+        if dynamic or return_errors:
+            if not 200 <= resp.status_code < 300:
+                raise ValueError(f"api_call_fail: {resp.status_code}")
+        elif resp.status_code != 200:
             logger.info(f'api_call_fail code={resp.status_code} res={resp.text}')
             raise Exception(f'api_call_fail: {resp.status_code} {resp.text}')
         return resp.text
@@ -186,14 +240,20 @@ class OpenApiTools(APIToolBase):
         logger.info('api_call url={}', path)
         method = self.get_request_method()
 
-        if dynamic:
+        return_errors = self.params.get("x-return-error-response") is True
+        if dynamic or return_errors:
             # 检查异步响应状态码以避免把上游错误中回显的凭据当作工具结果。
             if method not in {"get", "post", "put", "delete"}:
                 raise ValueError(f"http method is not support: {method}")
             client = self.async_client.requests.model_copy(update={"headers": {**self.headers, **dynamic}})
             if method != "get":
                 extra["json"] = json_data
-            async with client._arequest(method.upper(), path, params=params, allow_redirects=False, **extra) as response:
+            async with client._arequest(
+                method.upper(), path, params=params, allow_redirects=not dynamic, **extra
+            ) as response:
+                if return_errors and response.status >= 400:
+                    body = await response.read() if response.status < 500 and response.status != 401 else b""
+                    return self._error_output(response.status, body, dynamic)
                 if not 200 <= response.status < 300:
                     raise ValueError(f"api_call_fail: {response.status}")
                 return await response.text()
