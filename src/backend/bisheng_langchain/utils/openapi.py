@@ -7,6 +7,56 @@ from typing import Any
 # 解析前先归一化这类字符，避免用户填写的 JSON 被当成普通字符串透传。
 _UNICODE_SPACES = re.compile('[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]')
 
+_BLOCKED_HEADERS = {
+    "host", "connection", "content-length", "transfer-encoding", "content-type", "content-encoding",
+    "accept-encoding", "cookie", "set-cookie", "te", "trailer", "upgrade", "expect", "keep-alive",
+    "forwarded", "x-real-ip", "x-http-method-override", "x-original-url", "x-rewrite-url",
+}
+
+
+def header_parameters(parameters: list[dict]) -> dict[str, dict]:
+    """仅允许声明的简单请求头。避免同名参数在扁平的工具输入中互相覆盖。"""
+    headers = {}
+    other_names = {p["name"].lower() for p in parameters if p.get("in") != "header" and "name" in p}
+    for param in parameters:
+        if param.get("in") != "header":
+            continue
+        name = param["name"]
+        key = name.lower()
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9_-]+", name)
+            or key in _BLOCKED_HEADERS
+            or key.startswith(("proxy-", "x-forwarded-"))
+            or key in {"proxy", "self", "config", "callbacks", "run_manager", "tool_call_id", "output"}
+            or param.get("style", "simple") != "simple"
+            or "content" in param
+            or param["schema"]["type"] not in {"string", "integer", "number", "boolean"}
+            or (key == "authorization" and param["schema"]["type"] != "string")
+        ):
+            raise ValueError("Unsupported OpenAPI header")
+        if key in other_names or key in headers:
+            raise ValueError(f"Ambiguous OpenAPI header: {name}")
+        headers[key] = param
+    return headers
+
+
+def header_value(name: str, value: Any) -> str:
+    """Authorization 兼容裸 token 和已带 Bearer 前缀的变量。"""
+    if type(value) not in (str, float, int, bool):
+        raise ValueError(f"Invalid header: {name}")
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    if not re.fullmatch(r"[ -~]+", text) or not text.strip():
+        raise ValueError(f"Invalid header: {name}")
+    text = text.strip()
+    if name.lower() == "authorization":
+        if not isinstance(value, str):
+            raise ValueError("Invalid Bearer token")
+        token = re.sub(r"^Bearer +", "", text, flags=re.IGNORECASE)
+        if " " in token or token.lower() in {"bearer", "none", "null"}:
+            raise ValueError("Invalid Bearer token")
+        return f"Bearer {token}"
+    return text
+
 
 def convert_data_type_no_error(v: Any, data_type: Any) -> Any:
     try:

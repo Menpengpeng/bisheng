@@ -11,6 +11,7 @@ from jsonschema.exceptions import SchemaError
 
 from bisheng.common.errcode.dsh import DshToolArgumentsInvalidError, DshToolUnsupportedError
 from bisheng.utils.bounded_json import check_tree, strict_json
+from bisheng_langchain.utils.openapi import header_parameters
 
 RESERVED = frozenset({"proxy", "callbacks", "config", "run_manager", "tool_call_id", "self"})
 ANNOTATED_KEYS = frozenset(
@@ -131,12 +132,18 @@ def _find_operation(document, tool_name, path, method):
 
 
 def _body_schema(document, operation, method):
-    if method == "get" or operation.get("parameters"):
-        raise ValueError("Unsupported mixed parameters")
+    if method == "get":
+        raise ValueError("Unsupported GET body")
     content = operation["requestBody"]["content"]
     if set(content) != {"application/json"}:
         raise ValueError("Unsupported content type")
     root, _ = _resolve_reference(content["application/json"]["schema"], document, ())
+    if root.get("type") == "array":
+        required = ["body"] if operation["requestBody"].get("required") else []
+        root = {"type": "object", "properties": {"body": root}, "required": required}
+        body_name = "body"
+    else:
+        body_name = None
     if root.get("type") != "object":
         raise ValueError("Unsupported body schema")
     required = root.get("required", [])
@@ -144,13 +151,29 @@ def _body_schema(document, operation, method):
         {"name": name, "in": "body", "required": name in required, "schema": spec}
         for name, spec in root.get("properties", {}).items()
     ]
-    return dict(root), parameters
+    return dict(root), parameters, body_name
 
 
-def _query_schema(operation):
-    properties, required, parameters = {}, [], []
+def _operation_schema(document, operation, method, extra):
+    schema, parameters, body_name = {"type": "object"}, [], None
+    if "requestBody" in operation:
+        schema, parameters, body_name = _body_schema(document, operation, method)
+    if extra.get("body_parameter_name") != body_name:
+        raise ValueError("Saved body mapping does not match schema")
+    if operation.get("parameters") and {"minProperties", "maxProperties", "enum"} & schema.keys():
+        # 扁平化会改变这些约束所针对的对象。拒绝改变原请求体的校验语义。
+        raise ValueError("Unsupported mixed body constraints")
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        raise ValueError("Invalid body schema")
+    properties, required = properties.copy(), required.copy()
+    if any(name not in properties for name in required):
+        raise ValueError("Invalid required body property")
     for param in operation.get("parameters", []):
-        if param.get("in") != "query" or param.get("style", "form") != "form" or param.get("content"):
+        if param.get("in") != "header" and (
+            param.get("in") != "query" or param.get("style", "form") != "form" or param.get("content")
+        ):
             raise ValueError("Unsupported parameter location")
         name = param["name"]
         if name in properties:
@@ -159,7 +182,13 @@ def _query_schema(operation):
         if param.get("required", False):
             required.append(name)
         parameters.append(param)
-    return {"type": "object", "properties": properties, "required": required}, parameters
+    schema = _tighten({**schema, "properties": properties, "required": required}, document)
+    if any(
+        schema["properties"][p["name"]]["type"] in {"object", "array"}
+        for p in parameters if p["in"] != "body"
+    ):
+        raise ValueError("Nested parameter serialization is unsupported")
+    return schema, parameters
 
 
 def _resolve_reference(schema, document, active):
@@ -318,18 +347,18 @@ class SavedToolSchema:
                 raise ValueError("Unsupported operation")
             validate_destination(category.server_host.rstrip("/") + path)
             operation = _find_operation(document, tool.name, path, method)
-            if "requestBody" in operation:
-                schema, parameters = _body_schema(document, operation, method)
-            else:
-                schema, parameters = _query_schema(operation)
-            schema = _tighten(schema, document)
-            if "requestBody" not in operation and any(
-                spec["type"] in {"object", "array"} for spec in schema["properties"].values()
-            ):
-                raise ValueError("Nested query serialization is unsupported")
+            schema, parameters = _operation_schema(document, operation, method, extra)
             if _signature(parameters, document) != _signature(extra["parameters"], document):
                 raise ValueError("Saved operation does not match schema")
             authentication = _parse_json(category.extra)
+            headers = header_parameters(parameters)
+            fixed_header = None
+            if authentication.get("api_location") == "header":
+                fixed_header = authentication.get("parameter_name")
+            if getattr(category, "auth_method", 0) == 1 and category.auth_type in {"basic", "bearer"}:
+                fixed_header = "Authorization"
+            if fixed_header and fixed_header.lower() in headers:
+                raise ValueError("Authentication header is not caller controlled")
             # Query credentials cannot be caller-controlled; other wire locations are independent.
             if authentication.get("api_location") == "query" and any(
                 parameter["in"] == "query" and parameter["name"] == authentication.get("parameter_name")

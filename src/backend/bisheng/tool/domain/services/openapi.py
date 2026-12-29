@@ -2,6 +2,7 @@ import json
 from typing import Dict
 
 from bisheng.tool.domain.const import AuthMethod, AuthType
+from bisheng_langchain.utils.openapi import header_parameters
 
 
 class OpenApiSchema:
@@ -57,6 +58,8 @@ class OpenApiSchema:
 
         for path, path_info in paths.items():
             for method, method_info in path_info.items():
+                if method not in ["get", "post", "put", "delete"]:
+                    continue
                 one_api_info = {
                     "path": path,
                     "method": method,
@@ -64,9 +67,6 @@ class OpenApiSchema:
                     "operationId": method_info["operationId"],
                     "parameters": [],
                 }
-                if method not in ["get", "post", "put", "delete"]:
-                    continue
-
                 if "requestBody" in method_info:
                     for content_type, content in method_info["requestBody"]["content"].items():
                         if "$ref" in content["schema"]:
@@ -108,9 +108,12 @@ class OpenApiSchema:
                                     },
                                 }
                                 one_api_info["parameters"].append(param)
-                else:
-                    # no request body get parameters
-                    one_api_info["parameters"].extend(method_info.get("parameters", []))
+                # 请求头、路径和查询参数可以与请求体同时存在。保留原有 body 顺序。
+                for param in method_info.get("parameters", []):
+                    if "requestBody" in method_info and param.get("in") not in {"header", "path", "query"}:
+                        continue
+                    one_api_info["parameters"].append({"description": "", **param})
+                header_parameters(one_api_info["parameters"])
                 self.apis.append(one_api_info)
         return self.apis
 
@@ -126,6 +129,10 @@ class OpenApiSchema:
     ):
         if isinstance(extra, str):
             extra = json.loads(extra)
+        if auth_method == AuthMethod.NO.value and any(p.get("in") == "header" for p in extra.get("parameters", [])):
+            # 切换到动态鉴权后忽略编辑器残留的固定密钥和查询参数配置。
+            extra = {**extra, "api_location": None}
+            api_key = None
         # Stitching request header
         headers = {}
         if auth_method == AuthMethod.API_KEY.value:

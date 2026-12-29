@@ -4,6 +4,7 @@ import httpx
 from pydantic import Field
 
 from bisheng.common.errcode.dsh import (
+    DshToolArgumentsInvalidError,
     DshToolExecutionTimeoutError,
     DshToolOutputTooLargeError,
     DshToolResultInvalidError,
@@ -24,12 +25,14 @@ class BoundedOpenApiTools(OpenApiTools):
     def _split_arguments(self, kwargs):
         """Place validated arguments as-is; the legacy mapper would coerce numbers to float."""
         locations = {p["name"]: p["in"] for p in self.params["parameters"]}
-        params = {k: v for k, v in kwargs.items() if locations.get(k) != "body"}
+        params = {k: v for k, v in kwargs.items() if locations.get(k) == "query"}
         body = {k: v for k, v in kwargs.items() if locations.get(k) == "body"}
         if self.params.get("api_location") == "query" or self.api_location == "query":
             name = self.parameter_name or self.params.get("parameter_name")
             if name:
                 params[name] = self.api_key
+        if self.params.get("body_parameter_name"):
+            body = body.get(self.params["body_parameter_name"])
         return params, body
 
     async def arun(self, **kwargs):
@@ -37,9 +40,13 @@ class BoundedOpenApiTools(OpenApiTools):
             return await self._request(**kwargs)
 
     async def _request(self, **kwargs):
+        try:
+            dynamic = self._extract_headers(kwargs)
+        except ValueError:
+            raise DshToolArgumentsInvalidError() from None
         params, json_data = self._split_arguments(kwargs)
         url = validate_destination(self.get_real_path(None))
-        headers = {**self.headers, "Accept-Encoding": "identity"}
+        headers = {**self.headers, **dynamic, "Accept-Encoding": "identity"}
         try:
             async with httpx.AsyncClient(
                 headers=headers, timeout=self.request_timeout, follow_redirects=False, trust_env=False

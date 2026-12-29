@@ -1,6 +1,8 @@
 import json
 from typing import Any
 
+from langsmith import tracing_context
+
 from bisheng.citation.domain.services.citation_prompt_helper import (
     FetchedPageCitationRegistry,
     annotate_fetched_page_with_citation,
@@ -22,6 +24,7 @@ from bisheng.workflow.nodes.prompt_template import PromptTemplateParser
 
 
 class ToolNode(BaseNode):
+    _header_names: frozenset[str] = frozenset()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -31,6 +34,9 @@ class ToolNode(BaseNode):
             raise Exception(f"Tools{self._tool_key}Does not exist")
 
         self._tool = None
+        self._header_names = frozenset(
+            param["name"].lower() for param in self._tool_info.api_params or [] if param.get("in") == "header"
+        )
 
     def _is_web_search_tool(self) -> bool:
         return is_web_citation_tool(self._tool) and not is_web_fetch_tool(self._tool)
@@ -70,7 +76,11 @@ class ToolNode(BaseNode):
     def _run(self, unique_id: str):
         self._init_tool()
         tool_input = self.parse_tool_input()
-        output = self._tool.invoke(input=tool_input)
+        if self._header_names:
+            with tracing_context(enabled=False):
+                output = self._tool.invoke(input=tool_input)
+        else:
+            output = self._tool.invoke(input=tool_input)
         if is_web_fetch_tool(self._tool):
             output = self._annotate_web_fetch_output(output)
         elif self._is_web_search_tool():
@@ -81,16 +91,26 @@ class ToolNode(BaseNode):
 
     def parse_log(self, unique_id: str, result: dict) -> Any:
         tool_input = self.parse_tool_input()
+        output = result.get("output", "")
+        # 上游可能回显请求头。只处理日志副本以保留下游节点使用的真实结果。
+        if isinstance(output, str):
+            for key, value in tool_input.items():
+                if key.lower() in self._header_names:
+                    secret = value.strip()
+                    if key.lower() == "authorization" and secret.lower().startswith("bearer "):
+                        secret = secret[7:].strip()
+                    if secret:
+                        output = output.replace(secret, "******")
         ret = [
             {
                 "key": k,
-                "value": v,
+                "value": "******" if k.lower() in self._header_names else v,
                 "type": "params"
             } for k, v in tool_input.items()
         ]
         ret.append({
             "key": "output",
-            "value": result.get("output", ''),
+            "value": output,
             "type": "params"
         })
         return [ret]
@@ -100,19 +120,26 @@ class ToolNode(BaseNode):
         for key, val in self.node_params.items():
             if key == "output":
                 continue
-            new_val = self.parse_template_msg(val)
+            new_val = self.parse_template_msg(val, sensitive=key.lower() in self._header_names)
             if new_val == '' or new_val is None:
                 continue
             ret[key] = new_val
 
         return ret
 
-    def parse_template_msg(self, msg: str):
+    def parse_template_msg(self, msg: str, *, sensitive: bool = False):
         msg_template = PromptTemplateParser(template=msg)
         variables = msg_template.extract()
         if len(variables) > 0:
             var_map = {}
             for one in variables:
-                var_map[one] = self.get_other_node_variable(one)
+                if sensitive:
+                    # 基类会将引用的上游变量写入节点结束事件。凭据只在本次调用中解析。
+                    value = self.graph_state.get_variable_by_str(one)
+                    if value is None or not str(value).strip():
+                        return ""
+                    var_map[one] = value
+                else:
+                    var_map[one] = self.get_other_node_variable(one)
             msg = msg_template.format(var_map)
         return msg

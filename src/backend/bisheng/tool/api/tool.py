@@ -2,6 +2,7 @@ import json
 from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, Request
+from langsmith import tracing_context
 from pydantic import BaseModel, Field
 
 from bisheng.common.dependencies.user_deps import UserPayload
@@ -120,7 +121,11 @@ async def tool_run(*, login_user: UserPayload = Depends(UserPayload.get_login_us
     )
 
     openapi_tool = OpenApiTools.get_api_tool("test", **tool_params)
-    resp = await openapi_tool.arun(req.request_params)
+    if any(param.get("in") == "header" for param in extra["parameters"]):
+        with tracing_context(enabled=False):
+            resp = await openapi_tool.arun(req.request_params)
+    else:
+        resp = await openapi_tool.arun(req.request_params)
     return resp_200(data=resp)
 
 
